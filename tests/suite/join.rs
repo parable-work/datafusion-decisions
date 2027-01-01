@@ -1,6 +1,6 @@
 use crate::support::{rows, Mock};
 use datafusion::common::Result;
-use jev_datafusion::sql;
+use datafusion_decisions::sql;
 
 #[tokio::test]
 async fn inner_join_semantic_filter_runs_asynchronously_after_cheap_candidate_matching(

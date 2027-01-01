@@ -1,5 +1,5 @@
 //! Keep paid inner-join predicates in the native async Filter execution path.
-//! DataFusion 53 can push a WHERE predicate into Join.filter, whose physical
+//! DataFusion can push a WHERE predicate into Join.filter, whose physical
 //! expression evaluator is synchronous. Only inner joins are equivalent to a
 //! post-join filter; outer/semi/anti join matching semantics are not rewritten.
 use std::sync::Arc;
@@ -17,12 +17,12 @@ use datafusion::{
 };
 
 #[derive(Debug)]
-pub(crate) struct JevInnerJoinFilters {
+pub(crate) struct DecisionsInnerJoinFilters {
     pub functions: Vec<Arc<ScalarUDF>>,
 }
 
-impl JevInnerJoinFilters {
-    fn contains_jev(&self, expression: &Expr) -> Result<bool> {
+impl DecisionsInnerJoinFilters {
+    fn contains_decision(&self, expression: &Expr) -> Result<bool> {
         let mut found = false;
         expression.apply(|expression| {
             if let Expr::ScalarFunction(call) = expression {
@@ -41,15 +41,12 @@ impl JevInnerJoinFilters {
     }
 }
 
-impl OptimizerRule for JevInnerJoinFilters {
+impl OptimizerRule for DecisionsInnerJoinFilters {
     fn name(&self) -> &str {
-        "jev_inner_join_filters"
+        "decisions_inner_join_filters"
     }
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::BottomUp)
-    }
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -69,7 +66,7 @@ impl OptimizerRule for JevInnerJoinFilters {
         let mut cheap = Vec::new();
         let mut paid = Vec::new();
         for conjunct in split_conjunction(predicate) {
-            if self.contains_jev(conjunct)? {
+            if self.contains_decision(conjunct)? {
                 paid.push(conjunct.clone());
             } else {
                 cheap.push(conjunct.clone());

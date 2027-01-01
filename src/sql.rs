@@ -1,55 +1,70 @@
-use std::{borrow::Cow, ops::ControlFlow};
+use std::ops::ControlFlow;
 
-use crate::contract::{JevArgumentName as Arg, JevQuestionType};
-use datafusion::{
-    common::{DataFusionError, Result},
-    sql::sqlparser::{
-        ast::{
-            Expr, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArguments, Ident,
-            Value, VisitMut, VisitorMut,
-        },
-        dialect::GenericDialect,
-        parser::Parser,
+use crate::contract::{DecisionArgumentName as Arg, DecisionQuestionType};
+use datafusion::sql::{
+    parser::{CopyToSource, ResetStatement, Statement as DFStatement},
+    sqlparser::ast::{
+        Expr, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArguments, Ident, Value,
+        VisitMut, VisitorMut,
     },
 };
 
 pub fn parameter_names(name: &str) -> Option<Vec<&'static str>> {
-    let arguments = if name == "ask" {
-        vec![Arg::State, Arg::Questions, Arg::Model]
-    } else if JevQuestionType::ALL
-        .iter()
-        .any(|kind| kind.as_str() == name)
-    {
-        vec![Arg::State, Arg::Instructions, Arg::Criteria, Arg::Model]
+    let arguments = if name == DecisionQuestionType::MULTI_FUNCTION {
+        vec![Arg::Input, Arg::Questions, Arg::Model]
+    } else if DecisionQuestionType::TYPED_FUNCTIONS.contains(&name) {
+        vec![Arg::Input, Arg::Instructions, Arg::Criteria, Arg::Model]
     } else {
         return None;
     };
     Some(arguments.iter().map(Arg::as_str).collect())
 }
 
-/// Fill only omitted optional arguments. DataFusion still resolves, validates,
-/// and reorders named arguments through Signature::with_parameter_names.
-pub fn normalize_jev_sql(sql: &str) -> Result<Cow<'_, str>> {
-    let mut statements = Parser::parse_sql(&GenericDialect {}, sql)
-        .map_err(|error| DataFusionError::Plan(format!("invalid SQL: {error}")))?;
-    let mut normalizer = Defaults { changed: false };
-    let _: ControlFlow<()> = statements.visit(&mut normalizer);
-    if normalizer.changed {
-        Ok(Cow::Owned(
-            statements
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-        ))
-    } else {
-        Ok(Cow::Borrowed(sql))
+/// If `statement` is `RESET decisions.<setting>`, return the setting key name
+/// (such as `"model"` or `"on_error"`).
+pub(crate) fn reset_decisions_target(statement: &DFStatement) -> Option<String> {
+    let DFStatement::Reset(ResetStatement::Variable(name)) = statement else {
+        return None;
+    };
+    let normalized = name
+        .0
+        .iter()
+        .map(|part| part.to_string().trim_matches('"').to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(".");
+    normalized.strip_prefix("decisions.").map(str::to_owned)
+}
+
+/// Fill omitted optional arguments directly on the parsed DataFusion AST
+/// (without ever round-tripping SQL text back through `Display`).
+///
+/// DataFusion still resolves, validates, and reorders named arguments through
+/// `Signature::with_parameter_names`.
+pub(crate) fn normalize_statement(statement: &mut DFStatement) {
+    let mut normalizer = Defaults;
+    visit_df_statement(statement, &mut normalizer);
+}
+
+fn visit_df_statement(statement: &mut DFStatement, normalizer: &mut Defaults) {
+    match statement {
+        DFStatement::Statement(stmt) => {
+            let _: ControlFlow<()> = stmt.visit(normalizer);
+        }
+        DFStatement::CopyTo(copy) => {
+            if let CopyToSource::Query(query) = &mut copy.source {
+                let _: ControlFlow<()> = query.visit(normalizer);
+            }
+        }
+        DFStatement::Explain(explain) => {
+            visit_df_statement(&mut explain.statement, normalizer);
+        }
+        DFStatement::CreateExternalTable(_)
+        | DFStatement::CreateExternalCatalog(_)
+        | DFStatement::Reset(_) => {}
     }
 }
 
-struct Defaults {
-    changed: bool,
-}
+struct Defaults;
 
 impl VisitorMut for Defaults {
     type Break = ();
@@ -79,49 +94,59 @@ impl VisitorMut for Defaults {
         if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
             return ControlFlow::Continue(());
         }
-        let has_names = list
-            .args
-            .iter()
-            .any(|argument| !matches!(argument, FunctionArg::Unnamed(_)));
-        let first_optional = if name == JevQuestionType::Noul.as_str() {
-            2
-        } else {
-            names.len() - 1
-        };
-        if !has_names && list.args.len() < first_optional {
+        let required = 2;
+        if list.args.len() < required || list.args.len() >= names.len() {
             return ControlFlow::Continue(());
         }
-        for (index, optional_name) in names.iter().enumerate().skip(first_optional) {
-            let present = list
-                .args
-                .iter()
-                .enumerate()
-                .any(|(position, argument)| match argument {
-                    FunctionArg::Unnamed(_) => position == index,
-                    FunctionArg::Named { name, .. } => {
-                        if name.quote_style.is_some() {
-                            name.value == *optional_name
-                        } else {
-                            name.value.eq_ignore_ascii_case(optional_name)
-                        }
+        let mut positional = 0;
+        let mut named = Vec::new();
+        for argument in &list.args {
+            match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(_)) => {
+                    if !named.is_empty() {
+                        return ControlFlow::Continue(());
                     }
-                    _ => false,
-                });
-            if present {
-                continue;
+                    positional += 1;
+                }
+                FunctionArg::Named { name, .. }
+                | FunctionArg::ExprNamed {
+                    name: Expr::Identifier(name),
+                    ..
+                } => {
+                    let key = if name.quote_style.is_some() {
+                        name.value.clone()
+                    } else {
+                        name.value.to_ascii_lowercase()
+                    };
+                    named.push(key);
+                }
+                _ => return ControlFlow::Continue(()),
             }
-            let arg = FunctionArgExpr::Expr(Expr::Value(Value::Null.into()));
-            list.args.push(if has_names {
+        }
+        let missing: Vec<&str> = names
+            .iter()
+            .skip(positional)
+            .copied()
+            .filter(|name| !named.iter().any(|present| present == name))
+            .collect();
+        if missing.is_empty() || missing.iter().any(|name| !is_optional(name)) {
+            return ControlFlow::Continue(());
+        }
+        for name in missing {
+            list.args.push(if named.is_empty() {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Null.into())))
+            } else {
                 FunctionArg::Named {
-                    name: Ident::new(*optional_name),
-                    arg,
+                    name: Ident::new(name),
+                    arg: FunctionArgExpr::Expr(Expr::Value(Value::Null.into())),
                     operator: FunctionArgOperator::RightArrow,
                 }
-            } else {
-                FunctionArg::Unnamed(arg)
             });
-            self.changed = true;
         }
         ControlFlow::Continue(())
     }
+}
+
+fn is_optional(name: &str) -> bool {
+    matches!(name, "criteria" | "model")
 }

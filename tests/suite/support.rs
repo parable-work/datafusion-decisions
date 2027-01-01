@@ -14,7 +14,7 @@ use datafusion::{
     },
     prelude::{SessionConfig, SessionContext},
 };
-use jev_datafusion::{register_jev, JevProvider};
+use datafusion_decisions::{register, TypeSafe};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -37,7 +37,7 @@ impl Mock {
     pub async fn new(partitions: usize, batch_size: usize) -> Result<Self> {
         Self::with_response(partitions, batch_size, |body| {
             let state = body["state"].as_str().unwrap_or("");
-            (StatusCode::OK, json!({"model":"jev-1.13.0", "answers":{"q0":{"type":"noul","noul": if state.starts_with("reject") {0.1} else {0.9}}},"usage":{"input_tokens":10,"output_tokens":2}}).to_string())
+            (StatusCode::OK, json!({"model":"jev-1.16.0", "answers":{"q0":{"type":"noul","noul": if state.starts_with("reject") {0.1} else {0.9}}},"usage":{"input_tokens":10,"output_tokens":2}}).to_string())
         }, std::time::Duration::ZERO).await
     }
     pub async fn with_response(
@@ -61,6 +61,19 @@ impl Mock {
         response: impl Fn(&Value) -> (StatusCode, String) + Send + Sync + 'static,
         delay: std::time::Duration,
         pool: Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
+        Self::with_provider_builder(partitions, batch_size, response, delay, pool, |endpoint| {
+            TypeSafe::new(Some("test-only".into()), endpoint)
+        })
+        .await
+    }
+    pub async fn with_provider_builder(
+        partitions: usize,
+        batch_size: usize,
+        response: impl Fn(&Value) -> (StatusCode, String) + Send + Sync + 'static,
+        delay: std::time::Duration,
+        pool: Arc<dyn MemoryPool>,
+        build_provider: impl FnOnce(&str) -> Result<datafusion_decisions::DecisionProvider>,
     ) -> Result<Self> {
         let requests = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -96,10 +109,7 @@ impl Mock {
                 .with_batch_size(batch_size),
             Arc::new(RuntimeEnvBuilder::new().with_memory_pool(pool).build()?),
         );
-        register_jev(
-            &context,
-            Arc::new(JevProvider::new(Some("test-only".into()), &endpoint)?),
-        )?;
+        register(&context, Arc::new(build_provider(&endpoint)?))?;
         Ok(Self {
             context,
             requests,

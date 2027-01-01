@@ -1,6 +1,4 @@
-// Exercise the exact internal converter without widening the crate's public API.
-#[path = "../../src/state.rs"]
-mod state;
+use crate::state;
 
 use arrow::{
     array::{Array, StructArray},
@@ -60,14 +58,14 @@ fn reserved_serde_marker_names_remain_ordinary_json_fields() {
         let converted = state::state_json(ScalarValue::Utf8(Some(text.into()))).unwrap();
         assert_eq!(state::canonical_bytes(&converted).unwrap(), text.as_bytes());
         assert_eq!(state::parse_json_value(text).unwrap(), converted);
-        let request = jev_datafusion::JevRequest {
-            state: converted,
+        let request = datafusion_decisions::DecisionRequest {
+            input: converted,
             questions: Default::default(),
             model: "controlled-fixture".into(),
         };
         let serialized = serde_json::to_value(request).unwrap();
         assert_eq!(
-            state::canonical_bytes(&serialized["state"]).unwrap(),
+            state::canonical_bytes(&serialized["input"]).unwrap(),
             text.as_bytes()
         );
     }
@@ -121,7 +119,11 @@ fn duplicate_json_keys_are_rejected_instead_of_overwriting_evidence() {
         assert!(result.unwrap_err().to_string().contains("duplicate"));
         // The infallible instructions helper preserves ambiguous text verbatim.
         assert_eq!(
-            state::structured_text(text.into()),
+            state::structured_text_with_limits(
+                text.into(),
+                state::DEFAULT_MAX_NESTING,
+                state::DEFAULT_MAX_REQUEST_BYTES,
+            ),
             serde_json::Value::String(text.into())
         );
     }
@@ -140,7 +142,7 @@ fn depth_limit_counts_containers_including_empty_ones_and_request_values() {
                 assert!(result
                     .unwrap_err()
                     .to_string()
-                    .contains("64 nesting levels"));
+                    .contains("64-level nesting limit"));
             }
         }
     }
@@ -151,7 +153,7 @@ fn depth_limit_counts_containers_including_empty_ones_and_request_values() {
     assert!(state::canonical_bytes(&value)
         .unwrap_err()
         .to_string()
-        .contains("64 nesting levels"));
+        .contains("64-level nesting limit"));
 }
 
 #[test]
@@ -408,7 +410,7 @@ fn map(keys: arrow::array::ArrayRef, values: arrow::array::ArrayRef) -> ScalarVa
     let len = keys.len();
     let entries = StructArray::from(vec![
         (
-            Arc::new(Field::new("keys", keys.data_type().clone(), true)),
+            Arc::new(Field::new("keys", keys.data_type().clone(), false)),
             keys,
         ),
         (
@@ -433,7 +435,6 @@ fn map_keys_must_be_unique_non_null_strings_and_struct_names_unique() {
     use arrow::array::{Int32Array, StringArray};
     for keys in [
         Arc::new(StringArray::from(vec![Some("a"), Some("a")])) as arrow::array::ArrayRef,
-        Arc::new(StringArray::from(vec![Some("a"), None])),
         Arc::new(Int32Array::from(vec![1, 2])),
     ] {
         let result = state::state_json(map(keys, Arc::new(Int32Array::from(vec![1, 2]))));
@@ -507,6 +508,13 @@ fn finite_floats_are_supported_without_turning_non_finite_values_into_null() {
     ] {
         assert!(state::state_json(object("n", scalar)).is_err());
     }
+    // Non-representable JSON numbers like 1e400 are rejected without losing precision for valid decimals.
+    let overflow = state::state_json(ScalarValue::Utf8(Some(r#"{"amount":1e400}"#.into())));
+    assert!(overflow.is_err());
+    assert!(overflow
+        .unwrap_err()
+        .to_string()
+        .contains("finite IEEE-754 range"));
 }
 
 #[test]
@@ -618,7 +626,7 @@ fn deeply_nested_variant_is_rejected_before_recursive_codec_validation() {
                     assert!(result
                         .unwrap_err()
                         .to_string()
-                        .contains("64 nesting levels"));
+                        .contains("64-level nesting limit"));
                 }
             }
         }

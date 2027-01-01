@@ -10,7 +10,7 @@ use arrow::{
 };
 use axum::{routing::post, Json, Router};
 use datafusion::{common::Result, prelude::SessionContext};
-use jev_datafusion::{register_jev, sql, JevProvider};
+use datafusion_decisions::{register, sql, Compatible, TypeSafe};
 use serde_json::json;
 
 #[tokio::test]
@@ -21,16 +21,16 @@ async fn cheap_predicate_runs_before_paid_judgment() -> Result<()> {
         let count = counted.clone();
         async move {
             count.fetch_add(1, Ordering::SeqCst);
-            Json(json!({"model":"jev-1.13.0","answers":{"q0":{"type":"noul","noul":0.9}},"usage":{"input_tokens":10,"output_tokens":2}}))
+            Json(json!({"model":"jev-1.16.0","answers":{"q0":{"type":"noul","noul":0.9}},"usage":{"input_tokens":10,"output_tokens":2}}))
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let context = SessionContext::new();
-    register_jev(
+    register(
         &context,
-        Arc::new(JevProvider::new(Some("test-only".into()), &endpoint)?),
+        Arc::new(TypeSafe::new(Some("test-only".into()), &endpoint)?),
     )?;
     let schema = Arc::new(Schema::new(vec![
         Field::new("tenant_id", DataType::Int64, false),
@@ -204,7 +204,7 @@ async fn explain_analyze_exposes_operator_metrics() -> Result<()> {
     .await?;
     let text = arrow::util::pretty::pretty_format_batches(&result)?.to_string();
     for field in [
-        "JevExec",
+        "DecisionsExec",
         "requests=1",
         "cache_hits=1",
         "retries=0",
@@ -275,13 +275,13 @@ async fn cheap_filters_precede_cse_projections_and_paid_or_predicates() -> Resul
 }
 
 #[tokio::test]
-async fn ask_reused_by_registered_json_extractors_makes_one_request() -> Result<()> {
+async fn decisions_reused_by_registered_json_extractors_makes_one_request() -> Result<()> {
     let mut mock = Mock::new(1, 32).await?;
     datafusion_functions_json::register_all(&mut mock.context)?;
     mock.table(vec![vec![vec![(42, "one".into()), (42, "two".into())]]])?;
-    let query = r#"SELECT json_get_str(ask(body,'{"q0":{"type":"noul","instructions":"Q?"}}'),'model') AS model,
-      json_get_float(ask(body,'{"q0":{"type":"noul","instructions":"Q?"}}'),'answers','q0','noul') AS score
-      FROM episodes WHERE json_get_float(ask(body,'{"q0":{"type":"noul","instructions":"Q?"}}'),'answers','q0','noul')>.8"#;
+    let query = r#"SELECT json_get_str(decisions(body,'{"q0":{"type":"noul","instructions":"Q?"}}'),'model') AS model,
+      json_get_float(decisions(body,'{"q0":{"type":"noul","instructions":"Q?"}}'),'answers','q0','noul') AS score
+      FROM episodes WHERE json_get_float(decisions(body,'{"q0":{"type":"noul","instructions":"Q?"}}'),'answers','q0','noul')>.8"#;
     let result = sql(&mock.context, query).await?.collect().await?;
     assert_eq!(rows(&result), 2);
     assert_eq!(mock.count(), 2);
@@ -427,7 +427,7 @@ async fn counters_are_attached_to_the_operator_that_sent_requests() -> Result<()
     datafusion::physical_plan::collect(plan.clone(), mock.context.task_ctx()).await?;
     let mut counts = Vec::new();
     plan.apply(|node| {
-        if node.name() == "JevExec" {
+        if node.name() == "DecisionsExec" {
             let metrics = node.metrics().unwrap();
             let requests: usize = metrics
                 .iter()
@@ -454,12 +454,19 @@ async fn large_criteria_and_response_batch_never_repays_duplicate_keys() -> Resu
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let response =
         json!({"answers":{"q0":{"noul":0.9}},"future_detail":"r".repeat(96*1024)}).to_string();
-    let mock = Mock::with_response_and_pool(
+    let mock = Mock::with_provider_builder(
         1,
         512,
         move |_| (axum::http::StatusCode::OK, response.clone()),
         std::time::Duration::ZERO,
         pool.clone(),
+        |endpoint| {
+            Compatible::new(
+                Some("test-only".into()),
+                &format!("{endpoint}/v1/systemone"),
+                "wide-choice-model",
+            )
+        },
     )
     .await?;
     let criteria: Vec<_> = (0..256)
@@ -517,7 +524,7 @@ async fn cache_budget_exhaustion_is_fatal_even_in_null_mode() -> Result<()> {
     )
     .await?;
     mock.table(vec![vec![vec![(42, "same".into()), (42, "same".into())]]])?;
-    sql(&mock.context, "SET jev.on_error='null'")
+    sql(&mock.context, "SET decisions.on_error='null'")
         .await?
         .collect()
         .await?;
@@ -755,12 +762,19 @@ async fn large_choice_taxonomies_fit_a_configured_budget_without_duplicate_spend
     let response = json!({"answers":{"q0":{"type":"choice","choice":labels[0],"confidence":1.0/1024.0,"probabilities":probabilities}}}).to_string();
     assert!(128 * (rubric.len() + response.len()) > 16 * 1024 * 1024);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let mock = Mock::with_response_and_pool(
+    let mock = Mock::with_provider_builder(
         1,
         512,
         move |_| (axum::http::StatusCode::OK, response.clone()),
         std::time::Duration::ZERO,
         pool.clone(),
+        |endpoint| {
+            Compatible::new(
+                Some("test-only".into()),
+                &format!("{endpoint}/v1/systemone"),
+                "wide-choice-model",
+            )
+        },
     )
     .await?;
     let schema = Arc::new(Schema::new(vec![

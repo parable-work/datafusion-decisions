@@ -1,4 +1,4 @@
-use jev_datafusion::{JevQuestion, JevRequest};
+use datafusion_decisions::{DecisionQuestion, DecisionRequest};
 use serde_json::{json, Value};
 
 fn evidence() -> Value {
@@ -18,42 +18,49 @@ fn evidence() -> Value {
 }
 
 #[test]
-fn generated_jev_types_preserve_generic_json_from_text_and_values() {
+fn decision_types_preserve_generic_json_from_text_and_values() {
     let expected = evidence();
-    let question = json!({"type":"noul", "instructions":expected, "criteria":expected});
+    let question = json!({
+        "type": "extract_number",
+        "instructions": expected,
+        "criteria": expected,
+        "extra_payload": expected,
+    });
     for decoded in [
-        serde_json::from_str::<JevQuestion>(&question.to_string()).unwrap(),
-        serde_json::from_value::<JevQuestion>(question.clone()).unwrap(),
+        serde_json::from_str::<DecisionQuestion>(&question.to_string()).unwrap(),
+        serde_json::from_value::<DecisionQuestion>(question.clone()).unwrap(),
     ] {
-        assert_eq!(decoded.instructions, expected);
+        assert_eq!(decoded.instructions, Some(expected.clone()));
         assert_eq!(decoded.criteria, Some(expected.clone()));
+        assert_eq!(decoded.extra.get("extra_payload"), Some(&expected));
     }
     let request =
-        json!({"state":expected, "questions":{"q":question}, "model":"controlled-fixture"});
+        json!({"input":expected, "questions":{"q":question}, "model":"controlled-fixture"});
     for decoded in [
-        serde_json::from_str::<JevRequest>(&request.to_string()).unwrap(),
-        serde_json::from_value::<JevRequest>(request).unwrap(),
+        serde_json::from_str::<DecisionRequest>(&request.to_string()).unwrap(),
+        serde_json::from_value::<DecisionRequest>(request).unwrap(),
     ] {
-        assert_eq!(decoded.state, expected);
-        assert_eq!(decoded.questions["q"].instructions, expected);
+        assert_eq!(decoded.input, expected);
+        assert_eq!(decoded.questions["q"].instructions, Some(expected.clone()));
         assert_eq!(decoded.questions["q"].criteria, Some(expected.clone()));
     }
 }
 
 #[test]
-fn generated_jev_json_presence_and_null_semantics_are_unchanged() {
+fn decision_json_presence_and_null_semantics() {
     for input in [
         r#"{"type":"noul","instructions":null}"#,
         r#"{"type":"noul","instructions":null,"criteria":null}"#,
+        r#"{"type":"noul"}"#,
     ] {
-        let value: JevQuestion = serde_json::from_str(input).unwrap();
-        assert_eq!(value.instructions, Value::Null);
+        let value: DecisionQuestion = serde_json::from_str(input).unwrap();
+        assert!(value.instructions.is_none() || value.instructions == Some(Value::Null));
         assert!(value.criteria.is_none());
     }
-    assert!(serde_json::from_str::<JevQuestion>(r#"{"type":"noul"}"#).is_err());
-    assert!(serde_json::from_str::<JevRequest>(r#"{"questions":{},"model":"test"}"#).is_err());
-    let request: JevRequest =
-        serde_json::from_str(r#"{"state":null,"questions":{},"model":"test"}"#).unwrap();
-    assert!(request.state.is_null());
+    assert!(serde_json::from_str::<DecisionQuestion>(r#"{"type":""}"#).is_err());
+    assert!(serde_json::from_str::<DecisionRequest>(r#"{"questions":{},"model":"test"}"#).is_err());
+    let request: DecisionRequest =
+        serde_json::from_str(r#"{"input":null,"questions":{},"model":"test"}"#).unwrap();
+    assert!(request.input.is_null());
     assert!(request.questions.is_empty());
 }

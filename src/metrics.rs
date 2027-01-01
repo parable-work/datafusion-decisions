@@ -3,7 +3,7 @@ use std::sync::Arc;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 
 #[derive(Debug, Clone)]
-pub struct JevMetrics {
+pub struct DecisionMetrics {
     pub requests: Count,
     pub retries: Count,
     pub cache_hits: Count,
@@ -14,7 +14,7 @@ pub struct JevMetrics {
     pub unpriced_requests: Count,
 }
 
-impl JevMetrics {
+impl DecisionMetrics {
     pub fn new(set: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         let counter = |name| MetricBuilder::new(set).counter(name, partition);
         Self {
@@ -31,11 +31,11 @@ impl JevMetrics {
 }
 
 tokio::task_local! {
-    pub(crate) static INVOCATION_METRICS: Arc<JevMetrics>;
+    pub(crate) static INVOCATION_METRICS: Arc<DecisionMetrics>;
 }
 
-pub(crate) fn current_metrics() -> Arc<JevMetrics> {
+pub(crate) fn current_metrics() -> Arc<DecisionMetrics> {
     INVOCATION_METRICS
         .try_with(Arc::clone)
-        .unwrap_or_else(|_| Arc::new(JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0)))
+        .unwrap_or_else(|_| Arc::new(DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0)))
 }
