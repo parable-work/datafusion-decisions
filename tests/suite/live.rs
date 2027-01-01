@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, Float64Array};
 use datafusion::prelude::SessionContext;
-use jev_datafusion::{register, sql, JevProvider};
+use datafusion_decisions::{register, sql, DecisionProvider, Google, OpenRouter, TypeSafe};
 
 const QUESTION: &str = "SELECT noul('I was charged twice. Please refund one charge.', instructions => 'Is the customer asking for money back?')";
 
@@ -16,7 +16,7 @@ fn required_key(name: &str) -> String {
     value
 }
 
-async fn assert_probability(server_name: &str, provider: JevProvider) {
+async fn assert_probability(server_name: &str, provider: DecisionProvider) {
     let context = SessionContext::new();
     register(&context, Arc::new(provider)).unwrap();
     let batches = sql(&context, QUESTION)
@@ -39,12 +39,18 @@ async fn assert_probability(server_name: &str, provider: JevProvider) {
 }
 
 #[tokio::test]
+#[ignore = "calls Google Gemini Decisions; requires GEMINI_API_KEY"]
+async fn live_google_answers_one_noul() {
+    let key = required_key("GEMINI_API_KEY");
+    let provider = Google::new(Some(key), Google::DEFAULT_BASE_URL).unwrap();
+    assert_probability("Google", provider).await;
+}
+
+#[tokio::test]
 #[ignore = "calls OpenRouter; requires OPENROUTER_API_KEY"]
 async fn live_openrouter_answers_one_noul() {
     let key = required_key("OPENROUTER_API_KEY");
-    let provider =
-        jev_datafusion::OpenRouter::new(Some(key), jev_datafusion::OpenRouter::DEFAULT_BASE_URL)
-            .unwrap();
+    let provider = OpenRouter::new(Some(key), OpenRouter::DEFAULT_BASE_URL).unwrap();
     assert_probability("OpenRouter", provider).await;
 }
 
@@ -52,8 +58,6 @@ async fn live_openrouter_answers_one_noul() {
 #[ignore = "calls TypeSafe; requires TYPESAFE_API_KEY"]
 async fn live_typesafe_answers_one_noul() {
     let key = required_key("TYPESAFE_API_KEY");
-    let provider =
-        jev_datafusion::TypeSafe::new(Some(key), jev_datafusion::TypeSafe::DEFAULT_BASE_URL)
-            .unwrap();
+    let provider = TypeSafe::new(Some(key), TypeSafe::DEFAULT_BASE_URL).unwrap();
     assert_probability("TypeSafe", provider).await;
 }

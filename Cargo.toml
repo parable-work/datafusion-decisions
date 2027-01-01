@@ -1,27 +1,24 @@
 [package]
-name = "jev-datafusion"
-version = "1.0.0"
+name = "datafusion-decisions"
+version = "2.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "Apache-2.0"
-description = "DataFusion SQL functions for typed judgments across System One servers"
-repository = "https://github.com/parable-work/jev-datafusion"
+description = "DataFusion SQL functions for calibrated decision models across Google Gemini, TypeSafe Jev, OpenRouter, and compatible servers"
+repository = "https://github.com/parable-work/datafusion-decisions"
 readme = "README.md"
 
 [dependencies]
-arrow = { version = "=58.3.0", features = ["json"] }
-arrow-schema = { version = "=58.3.0", features = ["serde", "canonical_extension_types"] }
+arrow = { version = "=60.3.0", features = ["json"] }
+arrow-schema = { version = "=60.3.0", features = ["serde", "canonical_extension_types"] }
 async-trait = "0.1"
-datafusion = "=53.1.0"
-datafusion-functions-json = "=0.53.1"
+datafusion = "=56.1.0"
+datafusion-functions-json = "=0.56.0"
 fastrand = "2"
 futures = "0.3"
 httpdate = "1"
-parquet = { version = "=58.3.0", features = ["variant_experimental"] }
-parquet-variant = "=58.3.0"
-parquet-variant-compute = "=58.3.0"
-parquet-variant-json = "=58.3.0"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "rustls-tls-webpki-roots"] }
+parquet = { version = "=60.3.0", features = ["variant_experimental"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "http2", "rustls-tls-webpki-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 serde_path_to_error = "0.1.20"

@@ -1,6 +1,4 @@
-#[path = "../../src/state.rs"]
-#[allow(dead_code)] // Includes the shared converter; instructions are tested separately.
-mod state;
+use crate::state;
 
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +12,7 @@ use datafusion::{
     common::ScalarValue,
     prelude::{ParquetReadOptions, SessionContext},
 };
-use jev_datafusion::{register_jev, sql, JevProvider};
+use datafusion_decisions::{register, sql, TypeSafe};
 use parquet::{
     arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter},
     basic::LogicalType,
@@ -124,7 +122,7 @@ async fn parquet_source_encodings_produce_identical_real_udf_request_bytes() {
     writer.write(&input).unwrap();
     writer.close().unwrap();
     let reader = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap()).unwrap();
-    assert_eq!(
+    assert!(matches!(
         reader
             .metadata()
             .file_metadata()
@@ -133,10 +131,8 @@ async fn parquet_source_encodings_produce_identical_real_udf_request_bytes() {
             .get_fields()[4]
             .get_basic_info()
             .logical_type_ref(),
-        Some(&LogicalType::Variant {
-            specification_version: None
-        })
-    );
+        Some(LogicalType::Variant(_))
+    ));
     let decoded = reader.build().unwrap().next().unwrap().unwrap();
     assert_eq!(
         decoded.schema().field(4).extension_type_name(),
@@ -180,9 +176,9 @@ async fn parquet_source_encodings_produce_identical_real_udf_request_bytes() {
         axum::serve(listener, app).await.unwrap();
     });
     let context = SessionContext::new();
-    register_jev(
+    register(
         &context,
-        Arc::new(JevProvider::new(Some("controlled-fixture".into()), &endpoint).unwrap()),
+        Arc::new(TypeSafe::new(Some("controlled-fixture".into()), &endpoint).unwrap()),
     )
     .unwrap();
     context
@@ -262,9 +258,9 @@ async fn invalid_state_and_sql_null_send_zero_http_requests() {
         axum::serve(listener, app).await.unwrap();
     });
     let context = SessionContext::new();
-    register_jev(
+    register(
         &context,
-        Arc::new(JevProvider::new(Some("controlled-fixture".into()), &endpoint).unwrap()),
+        Arc::new(TypeSafe::new(Some("controlled-fixture".into()), &endpoint).unwrap()),
     )
     .unwrap();
     let null = sql(&context, "SELECT noul(CAST(NULL AS VARCHAR), 'question')")

@@ -4,21 +4,74 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
+  lint:
+    name: Format and clippy
     runs-on: ubuntu-latest
     steps:
-      - name: Free runner disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run tests
-        run: cargo test --tests --examples
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check rustdoc
         env:
-          CARGO_BUILD_JOBS: "2"
-      - name: Live TypeSafe and OpenRouter
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
+
+  msrv:
+    name: MSRV 1.95
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check compilation on MSRV
+        run: cargo check --locked --all-targets
+
+  test:
+    name: Test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit, integration, and example tests
+        run: cargo test --locked --lib --tests --examples
+      - name: Live TypeSafe test (when TYPESAFE_API_KEY is configured)
         env:
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+        run: |
+          if [ -n "$TYPESAFE_API_KEY" ]; then
+            cargo test --locked --test suite live::live_typesafe_answers_one_noul -- --ignored --nocapture
+          else
+            echo "Skipping live TypeSafe test (TYPESAFE_API_KEY not set)"
+          fi
+      - name: Live OpenRouter test (when OPENROUTER_API_KEY is configured)
+        env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          CARGO_BUILD_JOBS: "2"
-        run: cargo test --test suite live:: -- --ignored
+        run: |
+          if [ -n "$OPENROUTER_API_KEY" ]; then
+            cargo test --locked --test suite live::live_openrouter_answers_one_noul -- --ignored --nocapture
+          else
+            echo "Skipping live OpenRouter test (OPENROUTER_API_KEY not set)"
+          fi
+      - name: Live Google Gemini test (when GEMINI_API_KEY is configured)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            cargo test --locked --test suite live::live_google_answers_one_noul -- --ignored --nocapture
+          else
+            echo "Skipping live Google Gemini test (GEMINI_API_KEY not set)"
+          fi

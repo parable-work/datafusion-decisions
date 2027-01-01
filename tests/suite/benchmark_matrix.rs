@@ -13,8 +13,7 @@ use datafusion::{
     datasource::MemTable,
     prelude::{SessionConfig, SessionContext},
 };
-use jev_datafusion::{register_jev, sql, JevProvider};
-use jev_datafusion::{JevQuestionType, JevRequest};
+use datafusion_decisions::{register, sql, TypeSafe};
 use parquet::{
     arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter},
     basic::{Compression, ZstdLevel},
@@ -68,7 +67,7 @@ impl ControlledServer {
         let received = counters.clone();
         let app = Router::new().route(
             "/v1/systemone",
-            post(move |Json(request): Json<JevRequest>| {
+            post(move |Json(request): Json<Value>| {
                 let received = received.clone();
                 async move {
                     received.requests.fetch_add(1, Ordering::SeqCst);
@@ -78,7 +77,7 @@ impl ControlledServer {
                             .states
                             .lock()
                             .unwrap()
-                            .insert(request.state.to_string());
+                            .insert(request["state"].to_string());
                     }
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
@@ -104,9 +103,9 @@ impl ControlledServer {
                 .with_target_partitions(partitions)
                 .with_batch_size(2048),
         );
-        register_jev(
+        register(
             &context,
-            Arc::new(JevProvider::new(
+            Arc::new(TypeSafe::new(
                 Some("controlled-benchmark-only".into()),
                 &self.endpoint,
             )?),
@@ -115,12 +114,11 @@ impl ControlledServer {
     }
 }
 
-fn controlled_response(request: JevRequest) -> Value {
-    let answer = match request.questions["q0"].r#type {
-        JevQuestionType::Noul => json!({"type":"noul","noul":0.9}),
-        JevQuestionType::Choice => {
-            let row = request
-                .state
+fn controlled_response(request: Value) -> Value {
+    let answer = match request["questions"]["q0"]["type"].as_str() {
+        Some("noul") => json!({"type":"noul","noul":0.9}),
+        Some("choice") => {
+            let row = request["state"]
                 .as_str()
                 .and_then(|state| state.strip_prefix("record-"))
                 .and_then(|index| index.parse::<u64>().ok())
@@ -147,7 +145,7 @@ fn controlled_response(request: JevRequest) -> Value {
         }
         _ => panic!("unsupported benchmark question type"),
     };
-    json!({"model":request.model,"answers":{"q0":answer}})
+    json!({"model":request["model"],"answers":{"q0":answer}})
 }
 
 #[derive(Clone, Copy)]
@@ -423,7 +421,11 @@ async fn choice_outputs(rows: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatc
         .await?
         .collect()
         .await?;
-    let projected=context.sql("SELECT row_id, judgment.label AS label, judgment.confidence AS confidence FROM outputs ORDER BY row_id").await?.collect().await?;
+    let projected = context
+        .sql("SELECT row_id, judgment.choice AS choice, judgment.confidence AS confidence FROM outputs ORDER BY row_id")
+        .await?
+        .collect()
+        .await?;
     assert_eq!(server.counters.requests.load(Ordering::SeqCst), rows);
     Ok((full, projected, rows))
 }
@@ -512,7 +514,7 @@ fn command_text(program: &str, args: &[&str], root: &Path) -> String {
 }
 
 #[tokio::test]
-#[ignore = "bounded controlled-server matrix; opt in and set JEV_MOCK_MATRIX_WRITE_REPORT=1 to refresh the JSON artifact"]
+#[ignore = "bounded controlled-server matrix; opt in and set DECISIONS_MOCK_MATRIX_WRITE_REPORT=1 to refresh the JSON artifact"]
 async fn bounded_mock_matrix() -> Result<()> {
     let mut cases = Vec::new();
     for percent in [0, 50, 90] {
@@ -621,7 +623,7 @@ async fn bounded_mock_matrix() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let full = write_parquet(&directory.path().join("full-choice.parquet"), &full)?;
     let projected = write_parquet(
-        &directory.path().join("label-confidence.parquet"),
+        &directory.path().join("choice-confidence.parquet"),
         &projected,
     )?;
     assert_eq!(full["rows"], storage_rows);
@@ -662,7 +664,7 @@ async fn bounded_mock_matrix() -> Result<()> {
         "cases":observations,"storage":storage,
         "limitations":["Synthetic controlled outputs are not live semantic judgments.","Wall times include cold loopback connections and local runtime scheduling; one run per case is not a latency distribution or production throughput claim.","Concurrency cases deliberately add 5 ms of handler delay; other axes do not.","Storage results apply to these deterministic 75-option distributions, Parquet writer settings and sorted row order; Delta logs, object-store overhead and real model entropy are not measured.","Probability values are deterministic, but the actual UDF uses unordered maps; map entry order and exact compressed byte counts can vary between processes.","Existing 10k/400k scaling evidence was not rerun for this matrix."]
     });
-    if std::env::var("JEV_MOCK_MATRIX_WRITE_REPORT").as_deref() == Ok("1") {
+    if std::env::var("DECISIONS_MOCK_MATRIX_WRITE_REPORT").as_deref() == Ok("1") {
         let output = root.join("target/mock-matrix.json");
         std::fs::create_dir_all(output.parent().unwrap())?;
         let mut bytes = serde_json::to_vec_pretty(&report).unwrap();

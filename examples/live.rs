@@ -1,6 +1,7 @@
-//! Run the four judgment queries against TypeSafe or OpenRouter.
+//! Run the four decision queries against Google Gemini Decisions, TypeSafe Jev, or OpenRouter.
 //!
 //! ```text
+//! GEMINI_API_KEY=... cargo run --example live
 //! TYPESAFE_API_KEY=... cargo run --example live
 //! OPENROUTER_API_KEY=... cargo run --example live
 //! ```
@@ -15,16 +16,22 @@ use arrow::{
     util::pretty::print_batches,
 };
 use datafusion::prelude::SessionContext;
-use jev_datafusion::{register, sql, OpenRouter, TypeSafe};
+use datafusion_decisions::{register, sql, Google, OpenRouter, TypeSafe};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (server, server_name) = if std::env::var_os("OPENROUTER_API_KEY").is_some() {
+    let (server, server_name) = if std::env::var_os("GEMINI_API_KEY").is_some()
+        || std::env::var_os("GOOGLE_API_KEY").is_some()
+    {
+        (Google::from_env()?, "Google Gemini Decisions")
+    } else if std::env::var_os("OPENROUTER_API_KEY").is_some() {
         (OpenRouter::from_env()?, "OpenRouter")
     } else if std::env::var_os("TYPESAFE_API_KEY").is_some() {
         (TypeSafe::from_env()?, "TypeSafe")
     } else {
-        eprintln!("Set TYPESAFE_API_KEY or OPENROUTER_API_KEY, then rerun this example.");
+        eprintln!(
+            "Set GEMINI_API_KEY, OPENROUTER_API_KEY, or TYPESAFE_API_KEY, then rerun this example."
+        );
         std::process::exit(1);
     };
 
@@ -58,8 +65,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "SELECT score(message, instructions => 'How soon does this need a reply?', criteria => '[\"Can wait a week\",\"This week\",\"Today\"]') AS urgency FROM tickets",
         ),
         (
-            "ask",
-            "SELECT ask(message, questions => '{\"refund\":{\"type\":\"noul\",\"instructions\":\"Is the customer asking for money back?\"},\"queue\":{\"type\":\"choice\",\"instructions\":\"Which queue should handle this?\",\"criteria\":{\"billing\":\"Charges and refunds\",\"other\":\"Anything else\"}}}') AS raw FROM tickets",
+            "decisions",
+            "SELECT decisions(message, questions => '{\"refund\":{\"type\":\"noul\",\"instructions\":\"Is the customer asking for money back?\"},\"queue\":{\"type\":\"choice\",\"instructions\":\"Which queue should handle this?\",\"criteria\":{\"billing\":\"Charges and refunds\",\"other\":\"Anything else\"}}}') AS raw FROM tickets",
         ),
     ] {
         println!("\n-- {name}");

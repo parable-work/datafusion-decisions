@@ -1,3 +1,7 @@
+#[path = "../../src/state.rs"]
+#[allow(dead_code)]
+mod state;
+
 mod benchmark_matrix;
 mod datafusion_compatibility;
 mod execution;

@@ -4,7 +4,7 @@ use crate::support::Mock;
 use arrow::array::{Array, StringArray};
 use axum::http::StatusCode;
 use datafusion::common::Result;
-use jev_datafusion::sql;
+use datafusion_decisions::sql;
 use serde_json::json;
 
 // Exact answers are controlled fixtures from a local HTTP server, never live
@@ -46,7 +46,7 @@ async fn choice_and_score_probabilities_follow_fail_and_null_policy() -> Result<
             assert!(result.is_err(), "{kind} accepted invalid {field}={invalid}");
             let error = result.unwrap_err().to_string();
             assert!(error.contains(field), "{error}");
-            sql(&mock.context, "SET jev.on_error='null'")
+            sql(&mock.context, "SET decisions.on_error='null'")
                 .await?
                 .collect()
                 .await?;
@@ -100,7 +100,7 @@ async fn object_markers_cannot_masquerade_as_numeric_probabilities() -> Result<(
                     .expect_err(&format!("{kind} accepted object-valued {field}"))
                     .to_string();
                 assert!(error.contains(field), "{kind}: {error}");
-                sql(&mock.context, "SET jev.on_error='null'")
+                sql(&mock.context, "SET decisions.on_error='null'")
                     .await?
                     .collect()
                     .await?;
@@ -130,7 +130,7 @@ fn invalid_questions() -> Vec<String> {
 async fn literal_questions_use_strict_json_validation_before_execution() -> Result<()> {
     let mock = Mock::new(1, 32).await?;
     for (index, questions) in invalid_questions().into_iter().enumerate() {
-        let query = format!("SELECT ask('state', {})", quoted(&questions));
+        let query = format!("SELECT decisions('state', {})", quoted(&questions));
         let result = sql(&mock.context, &query).await;
         assert!(result.is_err(), "invalid question case {index} planned");
         let error = result.err().unwrap().to_string();
@@ -149,10 +149,10 @@ async fn column_question_errors_null_only_invalid_rows_without_spending() -> Res
         .into_iter()
         .map(|question| (42, question))
         .collect()]])?;
-    let query = "SELECT ask('state', body) FROM episodes";
+    let query = "SELECT decisions('state', body) FROM episodes";
     assert!(sql(&mock.context, query).await?.collect().await.is_err());
     assert_eq!(mock.count(), 1);
-    sql(&mock.context, "SET jev.on_error='null'")
+    sql(&mock.context, "SET decisions.on_error='null'")
         .await?
         .collect()
         .await?;
@@ -178,7 +178,7 @@ async fn column_question_errors_null_only_invalid_rows_without_spending() -> Res
 }
 
 #[tokio::test]
-async fn typed_probability_failures_leave_raw_ask_cache_bytes_available() -> Result<()> {
+async fn typed_probability_failures_leave_raw_decisions_cache_bytes_available() -> Result<()> {
     for kind in ["choice", "score"] {
         let probabilities = if kind == "choice" {
             json!({"a":0.2,"b":0.8})
@@ -197,7 +197,7 @@ async fn typed_probability_failures_leave_raw_ask_cache_bytes_available() -> Res
             Duration::ZERO,
         )
         .await?;
-        sql(&mock.context, "SET jev.on_error='null'")
+        sql(&mock.context, "SET decisions.on_error='null'")
             .await?
             .collect()
             .await?;
@@ -208,7 +208,7 @@ async fn typed_probability_failures_leave_raw_ask_cache_bytes_available() -> Res
         };
         let questions = json!({"q0":{"type":kind,"instructions":"Q?","criteria":criteria}});
         let query = format!(
-            "SELECT {kind}('same','Q?',{}) AS typed, ask('same',{}) AS raw",
+            "SELECT {kind}('same','Q?',{}) AS typed, decisions('same',{}) AS raw",
             quoted(&criteria.to_string()),
             quoted(&questions.to_string())
         );
@@ -235,7 +235,7 @@ async fn typed_probability_failures_leave_raw_ask_cache_bytes_available() -> Res
 }
 
 #[tokio::test]
-async fn ask_returns_malformed_and_future_response_bytes_unchanged() -> Result<()> {
+async fn decisions_returns_malformed_and_future_response_bytes_unchanged() -> Result<()> {
     for raw in [
         "not JSON {\nraw response\0\n",
         "{\n\"answers\":{\"q0\":{\"type\":\"future\",\"confidence\":42,\"new\":true}}}\n",
@@ -244,13 +244,13 @@ async fn ask_returns_malformed_and_future_response_bytes_unchanged() -> Result<(
             Mock::with_response(1, 32, move |_| (StatusCode::OK, raw.into()), Duration::ZERO)
                 .await?;
         for policy in ["fail", "null"] {
-            sql(&mock.context, &format!("SET jev.on_error='{policy}'"))
+            sql(&mock.context, &format!("SET decisions.on_error='{policy}'"))
                 .await?
                 .collect()
                 .await?;
             let output = sql(
                 &mock.context,
-                r#"SELECT ask('state','{"q0":{"type":"noul","instructions":"Q?"}}')"#,
+                r#"SELECT decisions('state','{"q0":{"type":"noul","instructions":"Q?"}}')"#,
             )
             .await?
             .collect()
@@ -310,19 +310,16 @@ async fn probability_endpoints_are_valid_and_score_is_not_a_probability() -> Res
 async fn strict_questions_preserve_marker_objects_and_exact_numbers() -> Result<()> {
     use axum::{routing::post, Router};
     use datafusion::prelude::SessionContext;
-    use jev_datafusion::JevRequest;
-    use jev_datafusion::{register_jev, JevProvider};
+    use datafusion_decisions::{register, TypeSafe};
+    use serde_json::Value;
     use std::sync::{Arc, Mutex};
     const QUESTIONS: &str = r#"{"q0":{"type":"choice","instructions":{"marker":{"$serde_json::private::Number":"1"},"amount":12345678901234567890.12345678901234567890123456789},"criteria":{"a":{"$serde_json::private::RawValue":"true"},"b":null}}}"#;
-    let received = Arc::new(Mutex::new(Vec::<JevRequest>::new()));
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = received.clone();
     let app = Router::new().route(
         "/v1/systemone",
         post(move |body: String| {
-            captured
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(&body).unwrap());
+            captured.lock().unwrap().push(body);
             async { "future response bytes\n" }
         }),
     );
@@ -332,13 +329,13 @@ async fn strict_questions_preserve_marker_objects_and_exact_numbers() -> Result<
         axum::serve(listener, app).await.unwrap();
     });
     let context = SessionContext::new();
-    register_jev(
+    register(
         &context,
-        Arc::new(JevProvider::new(Some("test-only".into()), &endpoint)?),
+        Arc::new(TypeSafe::new(Some("test-only".into()), &endpoint)?),
     )?;
     let output = sql(
         &context,
-        &format!("SELECT ask('state',{})", quoted(QUESTIONS)),
+        &format!("SELECT decisions('state',{})", quoted(QUESTIONS)),
     )
     .await?
     .collect()
@@ -354,19 +351,20 @@ async fn strict_questions_preserve_marker_objects_and_exact_numbers() -> Result<
     );
     let received = received.lock().unwrap();
     assert_eq!(received.len(), 1);
-    let question = &received[0].questions["q0"];
-    assert_eq!(
-        question.instructions["marker"],
-        json!({"$serde_json::private::Number":"1"})
+    let body = &received[0];
+    assert!(
+        body.contains(r#""$serde_json::private::Number":"1""#),
+        "{body}"
     );
-    assert_eq!(
-        question.instructions["amount"].to_string(),
-        "12345678901234567890.12345678901234567890123456789"
+    assert!(
+        body.contains("12345678901234567890.12345678901234567890123456789"),
+        "{body}"
     );
-    assert_eq!(
-        question.criteria.as_ref().unwrap()["a"],
-        json!({"$serde_json::private::RawValue":"true"})
+    assert!(
+        body.contains(r#""$serde_json::private::RawValue":"true""#),
+        "{body}"
     );
+    let _parsed: Value = serde_json::from_str(body).unwrap();
     server.abort();
     Ok(())
 }

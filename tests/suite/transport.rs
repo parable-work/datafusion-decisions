@@ -5,8 +5,7 @@ use std::sync::{
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use jev_datafusion::JevRequest;
-use jev_datafusion::{JevMetrics, JevProvider};
+use datafusion_decisions::{DecisionMetrics, DecisionRequest, TypeSafe};
 use serde_json::json;
 
 #[tokio::test]
@@ -36,10 +35,13 @@ async fn response_body_without_content_length_is_preserved() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
     assert_eq!(
-        provider.send(&request(), "ask", &metrics).await.unwrap(),
+        provider
+            .send(&request(), "decisions", &metrics)
+            .await
+            .unwrap(),
         raw
     );
     server.abort();
@@ -65,19 +67,23 @@ async fn oversized_response_body_is_rejected_without_content_length() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let provider = TypeSafe::new(Some("test-only".into()), &endpoint)
+        .unwrap()
+        .with_max_response_bytes(1_048_576)
+        .unwrap();
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
     let error = provider
-        .send(&request(), "ask", &metrics)
+        .send(&request(), "decisions", &metrics)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("1048576-byte JSON limit"));
+    assert_eq!(metrics.unpriced_requests.value(), 1);
     server.abort();
 }
 
-fn request() -> JevRequest {
+fn request() -> DecisionRequest {
     serde_json::from_value(
-        json!({"state":"synthetic recurring work","model":"jev-1.13.0",
+        json!({"input":"synthetic recurring work","model":"jev-1.16.0",
         "questions":{"q0":{"type":"noul","instructions":"Is recurrence evidenced?"}}}),
     )
     .unwrap()
@@ -87,17 +93,20 @@ fn request() -> JevRequest {
 async fn missing_usage_or_unknown_model_is_explicitly_unpriced() {
     for raw in [
         r#"{"model":"future-model","usage":{"input_tokens":100,"output_tokens":2}}"#,
-        r#"{"model":"jev-1.13.0","answers":{}}"#,
+        r#"{"model":"jev-1.16.0","answers":{}}"#,
         "future opaque body",
     ] {
         let app = Router::new().route("/v1/systemone", post(move || async move { raw }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-        let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+        let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         assert_eq!(
-            provider.send(&request(), "ask", &metrics).await.unwrap(),
+            provider
+                .send(&request(), "decisions", &metrics)
+                .await
+                .unwrap(),
             raw
         );
         assert_eq!(metrics.unpriced_requests.value(), 1);
@@ -127,11 +136,11 @@ async fn retry_after_beyond_deadline_fails_without_overflow_or_early_retry() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(500),
-        provider.send(&request(), "ask", &metrics),
+        provider.send(&request(), "decisions", &metrics),
     )
     .await
     .expect("an impossible retry deadline must fail promptly");
@@ -162,11 +171,11 @@ async fn overload_honors_retry_after_and_exhaustion_is_bounded() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
     let start = std::time::Instant::now();
     let error = provider
-        .send(&request(), "ask", &metrics)
+        .send(&request(), "decisions", &metrics)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("529"));
@@ -211,11 +220,11 @@ async fn dropping_request_closes_inflight_socket_within_one_second() {
             }
         });
         // Keep the provider/client alive after cancellation, as a real session does.
-        let provider = Arc::new(JevProvider::new(Some("test-only".into()), &endpoint).unwrap());
+        let provider = Arc::new(TypeSafe::new(Some("test-only".into()), &endpoint).unwrap());
         let running = provider.clone();
         let request_task = tokio::spawn(async move {
-            let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-            running.send(&request(), "ask", &metrics).await
+            let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+            running.send(&request(), "decisions", &metrics).await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
             .await
@@ -253,8 +262,8 @@ async fn authentication_and_validation_fail_without_retry() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-        let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+        let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let error = provider
             .send(&request(), "noul", &metrics)
             .await
@@ -269,14 +278,17 @@ async fn authentication_and_validation_fail_without_retry() {
 
 #[tokio::test]
 async fn usage_and_cost_are_metered_without_reserializing_the_body() {
-    const RAW: &str = "{ \"model\":\"jev-1.13.0\", \"answers\":{}, \"usage\":{\"input_tokens\":100,\"output_tokens\":25}, \"new\":true }\n";
+    const RAW: &str = "{ \"model\":\"jev-1.16.0\", \"answers\":{}, \"usage\":{\"input_tokens\":100,\"output_tokens\":25}, \"new\":true }\n";
     let app = Router::new().route("/v1/systemone", post(|| async { RAW }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let raw = provider.send(&request(), "ask", &metrics).await.unwrap();
+    let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let raw = provider
+        .send(&request(), "decisions", &metrics)
+        .await
+        .unwrap();
     assert_eq!(raw.as_bytes(), RAW.as_bytes());
     assert_eq!(metrics.input_tokens.value(), 100);
     assert_eq!(metrics.output_tokens.value(), 25);
@@ -308,13 +320,13 @@ async fn process_global_limit_is_shared_across_independent_clients() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let providers = [
-        JevProvider::new(Some("test-only".into()), &endpoint).unwrap(),
-        JevProvider::new(Some("test-only".into()), &endpoint).unwrap(),
+        TypeSafe::new(Some("test-only".into()), &endpoint).unwrap(),
+        TypeSafe::new(Some("test-only".into()), &endpoint).unwrap(),
     ];
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
     let request = request();
     let results = futures::future::join_all(
-        (0..24).map(|index| providers[index % 2].send(&request, "ask", &metrics)),
+        (0..24).map(|index| providers[index % 2].send(&request, "decisions", &metrics)),
     )
     .await;
     assert!(results.iter().all(Result::is_ok));
@@ -340,16 +352,19 @@ async fn retries_rate_limit_without_changing_raw_body() {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")], "busy").into_response()
             } else {
-                (StatusCode::OK, "{ \"model\":\"jev-1.13.0\", \"answers\":{}, \"usage\":{\"input_tokens\":10,\"output_tokens\":2} }\n").into_response()
+                (StatusCode::OK, "{ \"model\":\"jev-1.16.0\", \"answers\":{}, \"usage\":{\"input_tokens\":10,\"output_tokens\":2} }\n").into_response()
             }
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let provider = JevProvider::new(Some("test-only".into()), &endpoint).unwrap();
-    let metrics = JevMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let response = provider.send(&request(), "ask", &metrics).await.unwrap();
+    let provider = TypeSafe::new(Some("test-only".into()), &endpoint).unwrap();
+    let metrics = DecisionMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    let response = provider
+        .send(&request(), "decisions", &metrics)
+        .await
+        .unwrap();
     assert!(response.starts_with("{ ") && response.ends_with(" }\n"));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(metrics.requests.value(), 2);

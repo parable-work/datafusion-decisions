@@ -1,117 +1,125 @@
-![Parable, Apache DataFusion, and TypeSafe. jev-datafusion: noul, choice, score, ask.](docs/images/header.png)
+# datafusion-decisions
 
-# jev-datafusion
+Calibrated decision models inside [Apache DataFusion](https://datafusion.apache.org/) at warehouse scale. Instead of generating prose and regex-parsing text, decision models ([Google Gemini Decisions](https://ai.google.dev/gemini-api/docs/decisions), [TypeSafe Jev](https://typesafe.ai/), [OpenRouter Decisions](https://openrouter.ai/docs/api/reference/decisions), and compatible servers) return calibrated probabilities, discrete choices, and rubric scores with zero generated text tokens.
 
-[TypeSafe](https://typesafe.ai/) built Jev to hand software a decision instead of a paragraph: how likely something is, which option it is, or where it sits on a scale you wrote. jev-datafusion runs those decisions inside DataFusion, so you can do it at petabyte scale. That unlocks work that never fit in a single prompt. Score every open ticket. Route a year of email. Ask five questions of every meeting note and join the answers to the rest of the warehouse. A few of those queries are in [Examples](EXAMPLES.md).
+This crate does not vendor or fork DataFusion. You depend on DataFusion from crates.io and register four SQL functions on a `SessionContext`: `noul`, `choice`, `score`, and `decisions`.
 
-This crate does not contain DataFusion. You depend on DataFusion from crates.io and register the functions on a `SessionContext`. TypeSafe is one server. OpenRouter is another. Any endpoint that speaks the same JSON can be a third.
+## SQL surface (Google Decisions naming)
 
-## noul
+The SQL function names, parameter names, and return struct fields follow Google's Decisions API conventions while translating transparently across Google Direct, TypeSafe Direct, OpenRouter, and compatible endpoints:
 
-Yes or no. One float from 0 to 1. A value near 0.5 means the call is ambiguous.
+- **`noul(input, instructions, criteria => ..., model => ...)`** → `Float64`
+  Yes or no probability from `0.0` to `1.0`. Optional `criteria` accepts `{"true_description": "...", "false_description": "..."}` (Google style) or `{"true": "...", "false": "..."}` (TypeSafe/OpenRouter style) and translates automatically to the active server's wire format.
+- **`choice(input, instructions, criteria, model => ...)`** → `Struct { choice: Utf8, confidence: Float64, probabilities: Map<Utf8, Float64> }`
+  Pick one option from `criteria` (`{"option_id": "description", ...}`) and keep the calibrated distribution.
+- **`score(input, instructions, criteria, model => ...)`** → `Struct { score: Float64, confidence: Float64, probabilities: Map<Utf8, Float64>, legend: Map<Utf8, Utf8> }`
+  Rate `input` across ordered rubric levels (`["level 0", "level 1", ...]`). `score` is the probability-weighted expected level index.
+- **`decisions(input, questions, model => ...)`** → `Utf8`
+  Evaluate multiple questions about the same row in one request (up to 1,000 questions on Google Gemini Decisions) or use provider-specific primitives (such as `multi_choice` or `extract_*` on OpenRouter). Returns the server's raw response text unchanged (while failing closed on whole-request `prompt_feedback.block_reason` safety blocks).
 
-![noul](docs/images/noul.png)
-
-| p_refund |
-| --- |
-| 0.99 |
-
-## choice
-
-Pick one label and keep the full distribution. The result is a struct: `label`, `confidence`, `probabilities`.
-
-![choice](docs/images/choice.png)
-
-| label | confidence | probabilities |
-| --- | --- | --- |
-| billing | 0.97 | billing 0.97, technical 0.02, other 0.01 |
-
-## score
-
-Place the row on an ordered rubric. The score is the expected position on that list. The result is a struct: `score`, `confidence`, `probabilities`.
-
-![score](docs/images/score.png)
-
-| score | confidence | probabilities |
-| --- | --- | --- |
-| 1.86 | 0.84 | 0: 0.04, 1: 0.18, 2: 0.78 |
-
-## ask
-
-Several questions about the same row, in one request. The result is the server's response text, unchanged.
-
-![ask](docs/images/ask.png)
-
-| refund | queue | queue confidence |
-| --- | --- | --- |
-| 0.99 | billing | 0.96 |
-
-The tables are simulated answers for one row whose `message` is `I was charged twice for my annual plan this morning. Please refund one of the charges today.` They are not a live model call.
-
-Leave `model` off to use the server default. Pass `model => 'jev-1.13.0'` or `model => 'typesafe/jev-1.13'` when the call should be pinned. `SET jev.on_error = 'null'` turns a bad row into NULL. `fail` stops the query. A missing API key still fails while planning.
+Leave `model` off to use the server default (`gemini-decision-2` on Google, `jev-1.16.0` on TypeSafe, `typesafe/jev-1.16` on OpenRouter). Override per query with `SET decisions.model = '...'` or per call with `model => '...'`. `SET decisions.on_error = 'null'` turns recoverable per-row errors (including safety blocks and refusals) into SQL `NULL`; `fail` (the default) stops the query. Missing API keys and invalid literal arguments still fail while planning.
 
 ## Quick start
 
-This crate was written and tested against DataFusion 53.1.0.
+This crate was written and tested against DataFusion `56.1.0` and Arrow `60.3.0`.
 
 ```toml
 [dependencies]
-jev-datafusion = { git = "https://github.com/parable-work/jev-datafusion", tag = "v1.0.0" }
-datafusion = "=53.1.0"
+datafusion-decisions = { git = "https://github.com/parable-work/datafusion-decisions", tag = "v2.0.0" }
+datafusion = "=56.1.0"
 ```
 
 ```rust
 use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
-use jev_datafusion::{register, sql, TypeSafe};
+use datafusion_decisions::{register, sql, Google};
 
 let ctx = SessionContext::new();
-register(&ctx, Arc::new(TypeSafe::from_env()?))?;
+// Google Gemini Decisions direct. Reads GEMINI_API_KEY (or GOOGLE_API_KEY).
+// Default model: gemini-decision-2. POST https://generativelanguage.googleapis.com/v1beta/decisions
+register(&ctx, Arc::new(Google::from_env()?))?;
 
 let batches = sql(
     &ctx,
-    "SELECT noul(message, instructions => 'Is the customer asking for money back?') FROM tickets",
+    "SELECT noul(message, instructions => 'Is the customer asking for money back?') AS p_refund FROM tickets",
 )
 .await?
 .collect()
 .await?;
 ```
 
-Run queries through `jev_datafusion::sql`. That wrapper fills omitted optional arguments. `SessionContext::sql` will reject a call that skips `criteria` or `model`.
+Run queries through `datafusion_decisions::sql`. That wrapper fills omitted optional arguments (`criteria` on `noul`, `model` on all four functions). `SessionContext::sql` requires every parameter to be passed explicitly.
 
-Register one server. A second `register` fails because the names are already taken.
+Register one server per `SessionContext`. A second `register` fails because the function names are already taken.
 
-```rust
-// OpenRouter. Reads OPENROUTER_API_KEY. Default model: typesafe/jev-1.13
-// POST https://openrouter.ai/api/alpha/decisions
-register(&ctx, Arc::new(jev_datafusion::OpenRouter::from_env()?))?;
-```
+### Supported providers
 
 ```rust
-// Any other System One URL, including a model that is not Jev.
+// Google Gemini Decisions direct. Reads GEMINI_API_KEY (or GOOGLE_API_KEY).
+// Default model: gemini-decision-2
+// POST https://generativelanguage.googleapis.com/v1beta/decisions
+register(&ctx, Arc::new(datafusion_decisions::Google::from_env()?))?;
+
+// TypeSafe Jev direct. Reads TYPESAFE_API_KEY.
+// Default model: jev-1.16.0 (LTSafe)
+// POST https://api.typesafe.ai/v1/systemone
+register(&ctx, Arc::new(datafusion_decisions::TypeSafe::from_env()?))?;
+
+// OpenRouter Decisions API. Reads OPENROUTER_API_KEY.
+// Default model: typesafe/jev-1.16 (also supports google/gemini-decision-2, liquid/d1.3, cloudflare/clef-2, etc.)
+// POST https://openrouter.ai/api/v1/decisions
+register(&ctx, Arc::new(datafusion_decisions::OpenRouter::from_env()?))?;
+
+// Any compatible System One or Google Decisions endpoint, with optional custom auth/headers/capabilities:
 register(
     &ctx,
-    Arc::new(jev_datafusion::Compatible::new(
-        Some(api_key),
-        "https://example.test/v1/systemone",
-        "your-model-id",
-    )?),
+    Arc::new(
+        datafusion_decisions::Compatible::new(
+            Some(api_key),
+            "https://example.test/v1/systemone",
+            "your-model-id",
+        )?
+    ),
 )?;
 ```
 
-`jev-1.13.0` is only the TypeSafe default. TypeSafe reads `TYPESAFE_API_KEY` and posts to `https://api.typesafe.ai/v1/systemone`.
+## Provider differences and diagnostics
+
+Different decision models share almost identical semantics while differing in subtle wire details and limits. `datafusion-decisions` handles wire translation automatically and validates known provider/model limits before sending a request:
+
+| Capability | Google Direct (`gemini-decision-2`) | TypeSafe Direct (`jev-1.16.0`) | OpenRouter (`/api/v1/decisions`) |
+| --- | --- | --- | --- |
+| Wire input key | `input` (structured JSON serialized to string; multimodal `Content` / `Content[]` requires explicit `.with_multimodal_input(true)`) | `state` (string, object, or array) | `state` (string, object, or array) |
+| Auth header | `x-goog-api-key` | `Authorization: Bearer` | `Authorization: Bearer` |
+| `noul` criteria wire keys | `true_description` / `false_description` | `true` / `false` | `true` / `false` |
+| Questions per request | 1 to 1,000 (`[A-Za-z0-9_-]{1,64}`) | >= 1 | Model-dependent |
+| Choice options | 2 to 255 | 1 to 255 | Model-dependent |
+| Score levels | 2 to 255 non-empty strings | 2 to 10 (OpenAPI allows 1; lower via `with_capabilities` if needed) | Model-dependent (defaults to 2+; lower via `with_capabilities`) |
+| JSON nesting limit | 100 levels (per field) | 64 levels (per field) | 64 levels (per field) |
+| Question types in `decisions()` | `noul`, `choice`, `score` | `noul`, `choice`, `score` (`box` on `jev-1.14.0`+ via `with_header` + `with_body_field` or `with_capabilities`) | Open (`noul`, `predicate`, `choice`, `score`, `box` on `jev-1.14`+, `multi_choice`, `extract_*`, etc.) |
+| Pricing metrics | $0.10 / 1M input tokens (`usage.total_input_tokens`) | Standard list rate $0.042 / 1M input tokens (1.1x on `api.us.typesafe.ai`) | `usage.cost` when reported |
+
+Custom or future models can adjust limits and behavior with `DecisionProvider::with_capabilities`, `with_default_model`, `with_wire_format`, `with_auth`, `with_header`, `with_body_field`, `with_multimodal_input`, `with_max_request_bytes`, `with_max_response_bytes`, `with_retry_statuses`, `with_max_concurrency`, `with_batch_concurrency`, and `with_input_token_rate_nano_usd`. For example, to enable TypeSafe Direct `box` questions on `jev-1.14.0`+ with a shared reference image (note `with_body_field` sends the same `assets` map with every row, referenced by key in `input`/`instructions`/`criteria`):
+
+```rust
+let provider = TypeSafe::from_env()?
+    .with_header("TypeSafe-Danger-Zone-Images", "true")?
+    .with_body_field(
+        "assets",
+        serde_json::json!({"img0": {"format": "png", "data_base64": "..."}}),
+    )?;
+```
 
 ## Try it
 
 ```bash
+GEMINI_API_KEY=... cargo run --example live
 TYPESAFE_API_KEY=... cargo run --example live
 OPENROUTER_API_KEY=... cargo run --example live
 ```
 
-OpenRouter is used when both variables are set. The example prints the server name and the four result tables. It does not print the key.
-
-GitHub Actions runs the same kind of check once per server: one `noul`, and the answer must be a probability from 0 to 1. Those keys are repository secrets, not files in git. The rest of `cargo test` uses DataFusion against a local HTTP server, so the planner and the HTTP client are real without calling a hosted model.
+The rest of `cargo test` runs DataFusion against local mock HTTP servers so the planner, optimizer rules, spend guards, capability validator, and HTTP client are exercised without calling a hosted model:
 
 ```bash
 cargo test
@@ -119,23 +127,16 @@ cargo test
 
 ## Behavior worth knowing
 
-- At most eight HTTP requests are in flight per process. 429 is retried. TypeSafe and compatible endpoints also retry 529. Four attempts, 60 second deadline.
-- Identical requests in one batch are sent once. Distinct rows are separate requests. `ask` is how several questions share one request.
-- A missing key fails at planning time. The error names `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, or `JEV_API_KEY`.
-- TypeSafe prices `jev-1.13.0` at $0.042 per million input tokens. OpenRouter and compatible servers use `usage.cost` when the response includes it.
-- State can be text, JSON, an Arrow struct or map, or a Parquet Variant.
+- At most eight HTTP requests are in flight per process by default (configurable via `with_max_concurrency`). By default each DataFusion partition evaluates rows serially so stream cancellation or row failures never speculatively spend on later rows (parallelism scales across input partitions up to `max_concurrency`); call `with_batch_concurrency(n)` to also parallelize rows within a single partition with in-flight deduplication while keeping `LIMIT` queries without a blocking operator (sort, join, or aggregate) strictly serial. The 60-second per-request deadline starts after a concurrency permit is acquired. Unbilled connection failures and transient HTTP errors are retried with exponential backoff and `Retry-After` honoring (`408`/`429`/`500`/`502`/`503`/`504` on Google; `429`/`529` on TypeSafe; `408`/`429`/`502`/`503`/`504`/`524`/`529` on OpenRouter; `429`/`503`/`529` on `Compatible::new` and `408`/`429`/`502`/`503`/`504` on `Compatible::google`, all customizable via `with_retry_statuses`), up to four attempts.
+- Identical canonical wire requests within one batch are sent once; the batch deduplication cache, concurrent request windows, and materialized batch outputs (`decisions`, `noul`, `choice`, and `score`) are tracked against DataFusion's `MemoryPool`.
+- Cheap `WHERE` filters are pushed below paid decision evaluation, repeated identical expressions across `SELECT` and `WHERE` are computed once, and `LIMIT` (without an intervening sort, join, or aggregate) switches execution to demand-driven single-row chunks with serial partition polling so unconsumed rows are never paid for. Note that SQL `CASE` and `OR` evaluate async UDF inputs across all rows before branching; use a filtered subquery (`WHERE cheap_condition`) when you want to avoid paying for skipped rows. Similarly, because DataFusion evaluates async UDFs inside projection/filter operators, compute decision calls in a `SELECT` subquery or CTE first before referencing their alias in `ORDER BY`, `GROUP BY`, `FILTER`, window functions, outer join `ON`, correlated subqueries, `VALUES`, `UPDATE`, `DELETE`, or nested inside another decision call.
+- `input` can be UTF-8 text, JSON text, Arrow `Struct`, `Map`, `List`, `arrow.json`, `datafusion-functions-json` Union, or Parquet `Variant` (unsupported top-level column types such as integers or raw binary are rejected at planning time). On Google Direct, plain text rows are never promoted into multimodal `Content` blocks unless `.with_multimodal_input(true)` is explicitly enabled.
+- Provider safety blocks (`prompt_feedback.block_reason` or Google HTTP 400 safety errors), OpenRouter 403 moderation blocks, and context-length row errors (`max_tokens_exceeded`) fail closed under the default `fail` policy and become SQL `NULL` under `SET decisions.on_error = 'null'`. Typed wrappers (`noul`, `choice`, `score`) also fail closed on per-question refusals (`type: "refusal"`), while `decisions()` returns arbitrary HTTP 200 payloads unchanged (including per-question refusals or provider-specific 200 envelopes) unless the whole request was blocked by `prompt_feedback.block_reason`. Configuration, redirect (`3xx`), authentication, and schema errors (`401`, `402`, non-moderation `403`, `404`, `405`, `422`, `501`, and non-row `400`) remain fatal even under `on_error = 'null'`, and error diagnostics never echo raw provider messages or user input.
+- Use `SET decisions.model = '...'` to override the session default model and `RESET decisions.model` (or `RESET decisions.on_error`) through `datafusion_decisions::sql` to restore the provider default.
 
 ## Releases
 
-This project uses [semantic versioning](https://semver.org/). `1.0.0` is the first stable release. Install that tag, shown above, when you want a fixed version.
-
-Later releases are cut from `main` by [release-plz](https://release-plz.dev/). Write commits in the [conventional](https://www.conventionalcommits.org/) form:
-
-- `fix:` is a patch, `1.0.1`
-- `feat:` is a minor, `1.1.0`
-- `feat!:` or a `BREAKING CHANGE:` footer is a major, `2.0.0`
-
-release-plz opens a pull request with the version bump and changelog. Merging it creates the git tag and the GitHub release. The crate is not published to crates.io.
+This project uses [semantic versioning](https://semver.org/). Releases are cut from `main` by [release-plz](https://release-plz.dev/) from [conventional commits](https://www.conventionalcommits.org/). The crate is not published to crates.io.
 
 ## License
 
@@ -144,36 +145,27 @@ Apache-2.0. See [LICENSE](LICENSE).
 ## For an agent
 
 ```text
-Add jev-datafusion to this Rust project. Do not vendor or fork DataFusion.
+Add datafusion-decisions to this Rust project. Do not vendor or fork DataFusion.
 
-The crate was written and tested against DataFusion 53.1.0 and Arrow 58.3.0. If this project is already on that version, add:
+The crate is written and tested against DataFusion 56.1.0 and Arrow 60.3.0:
 
 [dependencies]
-jev-datafusion = { git = "https://github.com/parable-work/jev-datafusion", tag = "v1.0.0" }
-datafusion = "=53.1.0"
+datafusion-decisions = { git = "https://github.com/parable-work/datafusion-decisions", tag = "v2.0.0" }
+datafusion = "=56.1.0"
 
-If this project uses a newer DataFusion, do not downgrade the whole project to 53.1.0. Integrate the four functions into the version already in Cargo.toml. Keep the SQL surface the same: noul, choice, score, and ask. Update the registration and the call that fills optional arguments where SessionContext, async UDFs, or named-argument SQL have changed. Change this crate's DataFusion dependency only as far as that version requires, and fix the compile errors that follow. The goal is a working register() and jev_datafusion::sql() on the project's DataFusion, not a pin back to 53.1.0.
-
-Register exactly one server before any judgment query:
+Register one server on a SessionContext before any decision query:
 
 use std::sync::Arc;
 use datafusion::prelude::SessionContext;
-use jev_datafusion::{register, sql, OpenRouter, TypeSafe};
+use datafusion_decisions::{register, sql, Google, OpenRouter, TypeSafe};
 
 let ctx = SessionContext::new();
+// Google::from_env() reads GEMINI_API_KEY (or GOOGLE_API_KEY), default model: gemini-decision-2
+// TypeSafe::from_env() reads TYPESAFE_API_KEY, default model: jev-1.16.0
+// OpenRouter::from_env() reads OPENROUTER_API_KEY, default model: typesafe/jev-1.16
+register(&ctx, Arc::new(Google::from_env()?))?;
 
-// TypeSafe. Reads TYPESAFE_API_KEY. Default model: jev-1.13.0
-// POST https://api.typesafe.ai/v1/systemone
-register(&ctx, Arc::new(TypeSafe::from_env()?))?;
-
-// OpenRouter instead. Reads OPENROUTER_API_KEY. Default model: typesafe/jev-1.13
-// POST https://openrouter.ai/api/alpha/decisions
-// register(&ctx, Arc::new(OpenRouter::from_env()?))?;
-
-// Or any other System One URL and model id:
-// register(&ctx, Arc::new(jev_datafusion::Compatible::new(Some(api_key), "https://example.test/v1/systemone", "your-model-id")?))?;
-
-Run SQL through jev_datafusion::sql, not SessionContext::sql, so omitted optional arguments are filled.
+Run SQL through datafusion_decisions::sql so omitted optional arguments are filled:
 
 SELECT noul(message, instructions => 'Is the customer asking for money back?') AS p_refund FROM tickets;
 
@@ -181,7 +173,7 @@ SELECT choice(message, instructions => 'Which queue should handle this?', criter
 
 SELECT score(message, instructions => 'How soon does this need a reply?', criteria => '["Can wait a week","This week","Today"]') AS urgency FROM tickets;
 
-SELECT ask(
+SELECT decisions(
   message,
   questions => '{
     "refund": {
@@ -200,5 +192,5 @@ SELECT ask(
 ) AS raw
 FROM tickets;
 
-noul returns a float. choice returns label, confidence, and probabilities. score returns score, confidence, and probabilities. ask returns the response text unchanged. An explicit model => '...' argument overrides the server default. SET jev.on_error = 'null' turns a bad row into NULL instead of failing the query. Keep API keys in the environment. Do not commit them.
+noul returns Float64. choice returns Struct{choice, confidence, probabilities}. score returns Struct{score, confidence, probabilities, legend}. decisions returns the raw response text unchanged. Pass model => '...' to override per call, or SET decisions.model = '...'. SET decisions.on_error = 'null' turns recoverable row errors into NULL. Keep API keys in the environment. Do not commit them.
 ```

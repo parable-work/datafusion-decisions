@@ -1,25 +1,24 @@
 use std::any::Any;
 
-use crate::contract::{JevOnError, JevSessionOptions};
+use crate::contract::{DecisionOnError, DecisionsSessionOptions};
 use datafusion::common::{
     config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions},
     Result,
 };
 
-/// DataFusion's configuration adapter for the generated session contract.
+/// DataFusion configuration adapter for `SET decisions.*`.
 /// Deep cloning keeps SET changes out of already planned queries.
 #[derive(Debug, Clone, Default)]
-pub struct JevConfig(pub JevSessionOptions);
+pub struct DecisionsConfig(pub DecisionsSessionOptions);
 
-impl JevConfig {
-    /// Validate generated request options before inserting them into an
-    /// isolated DataFusion context. Existing tuple construction remains valid.
-    pub fn try_from_options(options: JevSessionOptions) -> Result<Self> {
-        validate_model(Some(&options.model))?;
+impl DecisionsConfig {
+    /// Validate session options before inserting them into a DataFusion context.
+    pub fn try_from_options(options: DecisionsSessionOptions) -> Result<Self> {
+        validate_model(options.model.as_deref())?;
         Ok(Self(options))
     }
 
-    pub(crate) fn options(config: &ConfigOptions) -> JevSessionOptions {
+    pub(crate) fn options(config: &ConfigOptions) -> DecisionsSessionOptions {
         config
             .extensions
             .get::<Self>()
@@ -28,11 +27,11 @@ impl JevConfig {
     }
 }
 
-impl ConfigExtension for JevConfig {
-    const PREFIX: &'static str = "jev";
+impl ConfigExtension for DecisionsConfig {
+    const PREFIX: &'static str = "decisions";
 }
 
-impl ExtensionOptions for JevConfig {
+impl ExtensionOptions for DecisionsConfig {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -49,20 +48,22 @@ impl ExtensionOptions for JevConfig {
         match key {
             "on_error" => {
                 self.0.on_error = match value {
-                    "fail" => JevOnError::Fail,
-                    "null" => JevOnError::Null,
+                    "fail" => DecisionOnError::Fail,
+                    "null" => DecisionOnError::Null,
                     _ => {
-                        return datafusion::common::config_err!("jev.on_error must be fail or null")
+                        return datafusion::common::config_err!(
+                            "decisions.on_error must be 'fail' or 'null', got '{value}'"
+                        )
                     }
                 };
             }
             "model" => {
                 validate_model(Some(value)).map_err(|_| {
-                    datafusion::common::config_datafusion_err!("jev.model cannot be empty")
+                    datafusion::common::config_datafusion_err!("decisions.model cannot be empty")
                 })?;
-                self.0.model = value.to_owned();
+                self.0.model = Some(value.to_owned());
             }
-            _ => return datafusion::common::config_err!("unknown Jev setting: {key}"),
+            _ => return datafusion::common::config_err!("unknown decisions setting: {key}"),
         }
         Ok(())
     }
@@ -70,22 +71,43 @@ impl ExtensionOptions for JevConfig {
     fn entries(&self) -> Vec<ConfigEntry> {
         vec![
             ConfigEntry {
-                key: "jev.on_error".into(),
+                key: "decisions.on_error".into(),
                 value: Some(self.0.on_error.to_string()),
                 description: "fail aborts the query; null returns NULL for recoverable row errors",
             },
             ConfigEntry {
-                key: "jev.model".into(),
-                value: Some(self.0.model.clone()),
-                description: "Default model for Jev calls that omit the model argument",
+                key: "decisions.model".into(),
+                value: self.0.model.clone(),
+                description: "Optional session model override for decision calls that omit model",
             },
         ]
     }
 }
 
+pub(crate) fn reset_setting(
+    context: &datafusion::prelude::SessionContext,
+    key: &str,
+) -> Result<()> {
+    let state_ref = context.state_ref();
+    let mut state = state_ref.write();
+    let extensions = &mut state.config_mut().options_mut().extensions;
+    if extensions.get::<DecisionsConfig>().is_none() {
+        extensions.insert(DecisionsConfig::default());
+    }
+    let config = extensions
+        .get_mut::<DecisionsConfig>()
+        .expect("DecisionsConfig was just ensured");
+    match key {
+        "model" => config.0.model = None,
+        "on_error" => config.0.on_error = DecisionOnError::Fail,
+        _ => return datafusion::common::config_err!("unknown decisions setting: {key}"),
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_model(model: Option<&str>) -> Result<()> {
     if model.is_some_and(|model| model.trim().is_empty()) {
-        return datafusion::common::exec_err!("Jev model cannot be empty");
+        return datafusion::common::exec_err!("decision model cannot be empty");
     }
     Ok(())
 }

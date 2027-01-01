@@ -16,16 +16,16 @@ use datafusion::{
         ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
     },
     parquet::arrow::ArrowWriter,
+    physical_expr::PhysicalExpr,
     physical_plan::{
-        stream::RecordBatchStreamAdapter, DisplayAs, DisplayFormatType, ExecutionPlan,
-        PlanProperties, SendableRecordBatchStream,
+        stream::RecordBatchStreamAdapter, ChildrenPropertiesMode, DisplayAs, DisplayFormatType,
+        ExecutionPlan, PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
     },
     prelude::ParquetReadOptions,
 };
+use datafusion_decisions::sql;
 use futures::StreamExt;
-use jev_datafusion::sql;
 use std::{
-    any::Any,
     fmt,
     sync::Arc,
     time::{Duration, Instant},
@@ -34,7 +34,7 @@ use std::{
 fn elapsed(plan: &Arc<dyn ExecutionPlan>) -> Result<Duration> {
     let mut nanos = 0;
     plan.apply(|node| {
-        if node.name() == "JevExec" {
+        if node.name() == "DecisionsExec" {
             nanos += node
                 .metrics()
                 .unwrap()
@@ -62,14 +62,17 @@ impl ExecutionPlan for DelayedInput {
     fn name(&self) -> &str {
         "DelayedInput"
     }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn properties(&self) -> &Arc<PlanProperties> {
         self.input.properties()
     }
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
     fn with_new_children(
         self: Arc<Self>,
@@ -98,7 +101,7 @@ impl ExecutionPlan for DelayedInput {
 }
 
 #[tokio::test]
-async fn jev_elapsed_compute_includes_async_evaluation_but_not_upstream_wait() -> Result<()> {
+async fn decisions_elapsed_compute_includes_async_evaluation_but_not_upstream_wait() -> Result<()> {
     let request_delay = Duration::from_millis(60);
     let upstream_delay = Duration::from_millis(300);
     for status in [
@@ -123,12 +126,15 @@ async fn jev_elapsed_compute_includes_async_evaluation_but_not_upstream_wait() -
             .await?;
         let plan = plan
             .transform_up(|node| {
-                if node.name() == "JevExec" {
+                if node.name() == "DecisionsExec" {
                     let input = Arc::new(DelayedInput {
                         input: node.children()[0].clone(),
                         delay: upstream_delay,
                     });
-                    return Ok(Transformed::yes(node.with_new_children(vec![input])?));
+                    return Ok(Transformed::yes(node.replace_children(
+                        vec![input],
+                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                    )?));
                 }
                 Ok(Transformed::no(node))
             })?
@@ -139,7 +145,7 @@ async fn jev_elapsed_compute_includes_async_evaluation_but_not_upstream_wait() -
         let wall = start.elapsed();
         let measured = elapsed(&plan)?;
         eprintln!(
-            "JEV_TIMING status={} wall_ms={} operator_ms={} requests={}",
+            "DECISIONS_TIMING status={} wall_ms={} operator_ms={} requests={}",
             status.as_u16(),
             wall.as_millis(),
             measured.as_millis(),
@@ -190,9 +196,6 @@ struct FieldMetadataProbe {
     signature: Signature,
 }
 impl ScalarUDFImpl for FieldMetadataProbe {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "field_metadata_probe"
     }
@@ -212,7 +215,7 @@ impl AsyncScalarUDFImpl for FieldMetadataProbe {
         Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
             args.arg_fields[0]
                 .metadata()
-                .get("jev:root-metadata")
+                .get("decisions:root-metadata")
                 .cloned()
                 .unwrap_or_else(|| "missing".into()),
         ))))
@@ -230,7 +233,7 @@ async fn parquet_root_field_metadata_reaches_native_async_arguments() -> Result<
     );
     let field =
         Field::new("body", DataType::Utf8, false).with_metadata(std::collections::HashMap::from([
-            ("jev:root-metadata".into(), "retained".into()),
+            ("decisions:root-metadata".into(), "retained".into()),
         ]));
     let schema = Arc::new(Schema::new(vec![field]));
     let columns: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec!["one"]))];
@@ -239,7 +242,7 @@ async fn parquet_root_field_metadata_reaches_native_async_arguments() -> Result<
     let mut writer = ArrowWriter::try_new(file.reopen()?, schema, None)?;
     writer.write(&batch)?;
     writer.close()?;
-    // DataFusion 53 clears root field metadata during schema inference by
+    // DataFusion clears root field metadata during schema inference by
     // default. Sources carrying semantic extension metadata must opt out of
     // that clearing, or provide an authoritative metadata-bearing schema.
     for (table, options, expected) in [

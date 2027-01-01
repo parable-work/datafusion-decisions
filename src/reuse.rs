@@ -1,6 +1,8 @@
-//! Carry an already computed judgment through row-preserving physical nodes.
+//! Carry an already computed decision through row-preserving physical nodes.
 //! DataFusion may put CSE projections or a pushed-down LIMIT between SELECT
 //! and WHERE; matching only adjacent logical Projection/Filter nodes misses it.
+use std::sync::Arc;
+
 use datafusion::{
     common::{
         tree_node::{Transformed, TreeNode},
@@ -15,10 +17,11 @@ use datafusion::{
         limit::{GlobalLimitExec, LocalLimitExec},
         projection::{ProjectionExec, ProjectionExpr},
         repartition::RepartitionExec,
-        ExecutionPlan,
+        ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions,
     },
 };
-use std::sync::Arc;
+
+use crate::planner::{async_exprs, is_volatile};
 
 type Plan = Arc<dyn ExecutionPlan>;
 type Expression = Arc<dyn PhysicalExpr>;
@@ -33,7 +36,7 @@ fn map_columns(
 ) -> Result<Expression> {
     Ok(expression
         .transform_up(|expression| {
-            Ok(match expression.as_any().downcast_ref::<Column>() {
+            Ok(match expression.downcast_ref::<Column>() {
                 Some(column) => Transformed::yes(map(column.index())),
                 None => Transformed::no(expression),
             })
@@ -42,14 +45,16 @@ fn map_columns(
 }
 
 fn find_computed(plan: Plan, expression: Expression) -> Result<Option<(Plan, usize)>> {
-    if let Some(exec) = plan.as_any().downcast_ref::<AsyncFuncExec>() {
-        return Ok(exec
-            .async_exprs()
+    if is_volatile(&expression)? {
+        return Ok(None);
+    }
+    if let Some(exec) = plan.downcast_ref::<AsyncFuncExec>() {
+        return Ok(async_exprs(exec)
             .iter()
             .position(|candidate| candidate.func.eq(&expression))
             .map(|index| (plan.clone(), exec.input().schema().fields().len() + index)));
     }
-    if let Some(projection) = plan.as_any().downcast_ref::<ProjectionExec>() {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         let mapped = map_columns(expression, |index| projection.expr()[index].expr.clone())?;
         if let Some((input, index)) = find_computed(projection.input().clone(), mapped)? {
             let computed = column(&input, index);
@@ -60,7 +65,7 @@ fn find_computed(plan: Plan, expression: Expression) -> Result<Option<(Plan, usi
                     let position = expressions.len();
                     expressions.push(ProjectionExpr::new(
                         computed,
-                        format!("__jev_reuse_{position}"),
+                        format!("__decisions_reuse_{position}"),
                     ));
                     position
                 }
@@ -72,7 +77,7 @@ fn find_computed(plan: Plan, expression: Expression) -> Result<Option<(Plan, usi
         }
         return Ok(None);
     }
-    if let Some(filter) = plan.as_any().downcast_ref::<FilterExec>() {
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         let mapped = map_columns(expression, |index| {
             column(
                 filter.input(),
@@ -105,14 +110,20 @@ fn find_computed(plan: Plan, expression: Expression) -> Result<Option<(Plan, usi
         }
         return Ok(None);
     }
-    if plan.as_any().is::<GlobalLimitExec>()
-        || plan.as_any().is::<LocalLimitExec>()
-        || plan.as_any().is::<CoalescePartitionsExec>()
-        || plan.as_any().is::<RepartitionExec>()
+    if plan.is::<GlobalLimitExec>()
+        || plan.is::<LocalLimitExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<RepartitionExec>()
         || plan.name() == "CooperativeExec"
     {
         if let Some((input, index)) = find_computed(plan.children()[0].clone(), expression)? {
-            return Ok(Some((plan.with_new_children(vec![input])?, index)));
+            return Ok(Some((
+                plan.replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?,
+                index,
+            )));
         }
     }
     Ok(None)
@@ -127,25 +138,27 @@ pub(crate) fn reuse_computed(plan: Plan, functions: &[Arc<ScalarUDF>]) -> Result
     let plan = if children.is_empty() {
         plan
     } else {
-        plan.with_new_children(children)?
+        plan.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?
     };
-    let Some(exec) = plan.as_any().downcast_ref::<AsyncFuncExec>() else {
+    let Some(exec) = plan.downcast_ref::<AsyncFuncExec>() else {
         return Ok(plan);
     };
     let mut input = exec.input().clone();
     let mut positions = Vec::new();
     let mut remaining = Vec::new();
-    for expression in exec.async_exprs() {
+    for expression in async_exprs(exec) {
         let owned = expression
             .func
-            .as_any()
             .downcast_ref::<ScalarFunctionExpr>()
             .is_some_and(|call| {
                 functions
                     .iter()
                     .any(|function| function.as_ref() == call.fun())
             });
-        if owned {
+        if owned && !is_volatile(&expression.func)? {
             if let Some((rewritten, index)) = find_computed(input.clone(), expression.func.clone())?
             {
                 input = rewritten;
@@ -156,7 +169,7 @@ pub(crate) fn reuse_computed(plan: Plan, functions: &[Arc<ScalarUDF>]) -> Result
         positions.push(Err(remaining.len()));
         remaining.push(expression.clone());
     }
-    if remaining.len() == exec.async_exprs().len() {
+    if remaining.len() == async_exprs(exec).len() {
         return Ok(plan);
     }
     let input_columns = input.schema().fields().len();

@@ -1,5 +1,5 @@
 //! Executable engine compatibility probes before the production UDF is wired.
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use async_trait::async_trait;
@@ -18,9 +18,6 @@ struct Probe {
 }
 
 impl ScalarUDFImpl for Probe {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "noul"
     }
@@ -45,7 +42,7 @@ impl AsyncScalarUDFImpl for Probe {
 fn context() -> Result<SessionContext> {
     let ctx = SessionContext::new();
     let signature = Signature::any(4, Volatility::Stable).with_parameter_names(vec![
-        "state",
+        "input",
         "instructions",
         "criteria",
         "model",
@@ -57,7 +54,7 @@ fn context() -> Result<SessionContext> {
 #[tokio::test]
 async fn stable_literal_must_use_async_path() -> Result<()> {
     let batches = context()?
-        .sql("SELECT noul('work', 'recurring?', NULL, 'jev-1.13.0')")
+        .sql("SELECT noul('work', 'recurring?', NULL, 'gemini-decision-2')")
         .await?
         .collect()
         .await?;
@@ -67,9 +64,10 @@ async fn stable_literal_must_use_async_path() -> Result<()> {
 
 #[tokio::test]
 async fn named_model_must_allow_optional_criteria_gap() -> Result<()> {
-    let sql = jev_datafusion::normalize_jev_sql(
-        "SELECT noul('work', instructions => 'recurring?', model => 'jev-1.13.0')",
-    )?;
-    let _ = context()?.sql(&sql).await?;
+    let _ = datafusion_decisions::sql(
+        &context()?,
+        "SELECT noul('work', instructions => 'recurring?', model => 'gemini-decision-2')",
+    )
+    .await?;
     Ok(())
 }

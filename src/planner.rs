@@ -19,17 +19,21 @@ use datafusion::{
         filter::{FilterExec, FilterExecBuilder},
         projection::ProjectionExec,
         repartition::RepartitionExec,
-        ExecutionPlan,
+        ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions,
     },
 };
 
 type Plan = Arc<dyn ExecutionPlan>;
 type Expression = Arc<dyn PhysicalExpr>;
 
-pub(crate) fn is_jev(expression: &AsyncFuncExpr, functions: &[Arc<ScalarUDF>]) -> bool {
+#[allow(deprecated)]
+pub(crate) fn async_exprs(exec: &AsyncFuncExec) -> &[Arc<AsyncFuncExpr>] {
+    exec.async_exprs()
+}
+
+pub(crate) fn is_decision(expression: &AsyncFuncExpr, functions: &[Arc<ScalarUDF>]) -> bool {
     expression
         .func
-        .as_any()
         .downcast_ref::<ScalarFunctionExpr>()
         .is_some_and(|call| {
             functions
@@ -38,18 +42,15 @@ pub(crate) fn is_jev(expression: &AsyncFuncExpr, functions: &[Arc<ScalarUDF>]) -
         })
 }
 
-pub(crate) fn has_jev(plan: &Plan, functions: &[Arc<ScalarUDF>]) -> bool {
-    plan.as_any()
-        .downcast_ref::<AsyncFuncExec>()
-        .is_some_and(|exec| {
-            exec.async_exprs()
-                .iter()
-                .any(|expr| is_jev(expr, functions))
-        })
-        || plan
-            .children()
+pub(crate) fn has_decision(plan: &Plan, functions: &[Arc<ScalarUDF>]) -> bool {
+    plan.downcast_ref::<AsyncFuncExec>().is_some_and(|exec| {
+        async_exprs(exec)
             .iter()
-            .any(|child| has_jev(child, functions))
+            .any(|expr| is_decision(expr, functions))
+    }) || plan
+        .children()
+        .iter()
+        .any(|child| has_decision(child, functions))
 }
 
 fn map_columns(
@@ -58,7 +59,7 @@ fn map_columns(
 ) -> Result<Expression> {
     Ok(expression
         .transform_up(|expression| {
-            Ok(match expression.as_any().downcast_ref::<Column>() {
+            Ok(match expression.downcast_ref::<Column>() {
                 Some(column) => Transformed::yes(map(column.index())),
                 None => Transformed::no(expression),
             })
@@ -66,7 +67,7 @@ fn map_columns(
         .data)
 }
 
-fn is_volatile(expression: &Expression) -> Result<bool> {
+pub(crate) fn is_volatile(expression: &Expression) -> Result<bool> {
     let mut volatile = false;
     expression.apply(|expression| {
         if expression.is_volatile_node() {
@@ -87,11 +88,10 @@ fn move_below_paid(
     if is_volatile(&predicate)? {
         return Ok(None);
     }
-    if let Some(exec) = plan.as_any().downcast_ref::<AsyncFuncExec>() {
-        if !exec
-            .async_exprs()
+    if let Some(exec) = plan.downcast_ref::<AsyncFuncExec>() {
+        if !async_exprs(exec)
             .iter()
-            .any(|expression| is_jev(expression, functions))
+            .any(|expression| is_decision(expression, functions))
         {
             return Ok(None);
         }
@@ -106,17 +106,22 @@ fn move_below_paid(
             None => Arc::new(FilterExec::try_new(predicate, exec.input().clone())?),
         };
         return Ok(Some(Arc::new(AsyncFuncExec::try_new(
-            exec.async_exprs().to_vec(),
+            async_exprs(exec).to_vec(),
             input,
         )?)));
     }
-    if let Some(projection) = plan.as_any().downcast_ref::<ProjectionExec>() {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         let predicate = map_columns(predicate, |index| projection.expr()[index].expr.clone())?;
         return move_below_paid(projection.input().clone(), predicate, functions)?
-            .map(|input| plan.with_new_children(vec![input]))
+            .map(|input| {
+                plan.replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+            })
             .transpose();
     }
-    if let Some(filter) = plan.as_any().downcast_ref::<FilterExec>() {
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         if filter.fetch().is_some() {
             return Ok(None);
         }
@@ -131,15 +136,25 @@ fn move_below_paid(
             ))
         })?;
         return move_below_paid(filter.input().clone(), predicate, functions)?
-            .map(|input| plan.with_new_children(vec![input]))
+            .map(|input| {
+                plan.replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+            })
             .transpose();
     }
-    if plan.as_any().is::<CoalescePartitionsExec>() && plan.fetch().is_none()
-        || plan.as_any().is::<RepartitionExec>()
+    if plan.is::<CoalescePartitionsExec>() && plan.fetch().is_none()
+        || plan.is::<RepartitionExec>()
         || plan.name() == "CooperativeExec"
     {
         return move_below_paid(plan.children()[0].clone(), predicate, functions)?
-            .map(|input| plan.with_new_children(vec![input]))
+            .map(|input| {
+                plan.replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+            })
             .transpose();
     }
     Ok(None)
@@ -154,12 +169,15 @@ pub(crate) fn push_cheap_filters(plan: Plan, functions: &[Arc<ScalarUDF>]) -> Re
     let plan = if children.is_empty() {
         plan
     } else {
-        plan.with_new_children(children)?
+        plan.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?
     };
-    let Some(filter) = plan.as_any().downcast_ref::<FilterExec>() else {
+    let Some(filter) = plan.downcast_ref::<FilterExec>() else {
         return Ok(plan);
     };
-    if !has_jev(filter.input(), functions) {
+    if !has_decision(filter.input(), functions) {
         return Ok(plan);
     }
     let mut input = filter.input().clone();
